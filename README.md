@@ -23,23 +23,32 @@ still retrieve the published clients, which do not yet have this command.
 
 ## Install the CLIs
 
-The published CLIs require Node.js 22 or newer.
-
 ### Windows (PowerShell)
 
-Windows installation is available only through the official `irm` entry
-points. Each installer downloads the pinned 1.0.1 archive from
-`cli.lumeri.io`, verifies its SHA-256 digest, disables package lifecycle
-scripts, and verifies the installed command shim.
+Lumeri Video CLI installs on 64-bit Windows (x64 or ARM64) through the official
+`irm` entry point. Node.js does not need to be installed first, and
+administrator rights are not needed:
 
 ```powershell
 irm https://cli.lumeri.io/windows/install-video.ps1 | iex
-irm https://cli.lumeri.io/windows/install-quanta.ps1 | iex
 ```
+
+The installer installs into the current user's `%LOCALAPPDATA%\Lumeri\cli`
+folder. It downloads the official Node.js 26.13.1 LTS build from `nodejs.org`
+and the pinned Lumeri Video CLI 1.0.1 archive from `cli.lumeri.io`, verifies the
+SHA-256 digest of each, installs the package with lifecycle scripts disabled,
+checks that `luvi --version` starts, and adds the folder's `bin` subfolder to
+the user `Path`. `luvi` works in the same window right away; windows that were
+already open need to be reopened. The private Node.js is used only by `luvi` and
+is not added to `Path`.
+
+Run the same command again to repair or update the installation. To remove it,
+delete `%LOCALAPPDATA%\Lumeri\cli` and remove `%LOCALAPPDATA%\Lumeri\cli\bin`
+from the user `Path`.
 
 ### macOS and Linux
 
-Install from npm:
+The published CLIs require Node.js 22 or newer. Install from npm:
 
 ```sh
 npm install --global lumeri-video

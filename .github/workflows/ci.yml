@@ -47,7 +47,7 @@ jobs:
 
   windows-irm-install:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -92,18 +92,72 @@ jobs:
           }
           if ($failed) { exit 1 }
 
-      - name: Install both public CLIs through irm
+      - name: Install Lumeri Video CLI through irm | iex with no system Node.js
         shell: powershell
         run: |
-          $installPrefix = Join-Path $env:RUNNER_TEMP "lumeri-irm-install"
-          $env:npm_config_prefix = $installPrefix
-          irm https://cli.lumeri.io/windows/install-video.ps1 | iex
-          irm https://cli.lumeri.io/windows/install-quanta.ps1 | iex
+          $env:Path = (($env:Path -split ";") | Where-Object { $_ -ne "" } | Where-Object { -not (Test-Path -LiteralPath (Join-Path $_ "node.exe")) }) -join ";"
+          if (Get-Command node.exe -ErrorAction SilentlyContinue) { throw "A system Node.js is still on Path." }
 
-          & (Join-Path $installPrefix "luvi.cmd") --help
-          if ($LASTEXITCODE -ne 0) { throw "luvi --help failed after irm installation" }
-          & (Join-Path $installPrefix "luqu.cmd") --help
-          if ($LASTEXITCODE -ne 0) { throw "luqu --help failed after irm installation" }
+          $earlierBin = Join-Path $env:APPDATA "lumeri-ci-earlier-npm"
+          New-Item -ItemType Directory -Force -Path $earlierBin | Out-Null
+          Set-Content -LiteralPath (Join-Path $earlierBin "luvi.ps1") -Value 'throw "The earlier luvi.ps1 must not run."'
+          $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+          $rawUserPath = [string]$environmentKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $environmentKey.SetValue("Path", (@($rawUserPath, "%USERPROFILE%\lumeri-ci-marker", $earlierBin) | Where-Object { $_ -ne "" }) -join ";", [Microsoft.Win32.RegistryValueKind]::ExpandString)
+          $environmentKey.Close()
+          $env:Path = "$env:Path;$earlierBin"
+
+          $output = Get-Content -Raw -LiteralPath install/windows/install-video.ps1 | Invoke-Expression
+          $output
+
+          $root = Join-Path $env:LOCALAPPDATA "Lumeri\cli"
+          $launcher = Join-Path $root "bin\luvi.cmd"
+          if ((Get-Command luvi).Source -ne $launcher) { throw "luvi resolved to $((Get-Command luvi).Source)." }
+          $version = (& luvi --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -ne "1.0.1") { throw "luvi --version printed '$version'." }
+          & luvi --help
+          if ($LASTEXITCODE -ne 0) { throw "luvi --help failed after irm installation." }
+          if (($output | Out-String) -notmatch [regex]::Escape("An earlier luvi is still present at $earlierBin\luvi.ps1")) { throw "The earlier luvi was not reported." }
+          if (Test-Path variable:nodeBuilds) { throw "The installer left its variables in the caller." }
+          try { $null = $undefinedAfterInstall } catch { throw "The installer left Set-StrictMode on in the caller." }
+
+          $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")
+          $rawUserPath = [string]$environmentKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $pathKind = $environmentKey.GetValueKind("Path")
+          $environmentKey.Close()
+          if ($pathKind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw "The user Path is now $pathKind." }
+          if (-not $rawUserPath.StartsWith("$root\bin;")) { throw "The user Path does not start with the luvi folder: $rawUserPath" }
+          if ($rawUserPath -notlike "*%USERPROFILE%\lumeri-ci-marker*") { throw "The user Path lost an unexpanded entry: $rawUserPath" }
+
+      - name: Re-run the installer over the existing installation
+        shell: powershell
+        run: |
+          $env:Path = (($env:Path -split ";") | Where-Object { $_ -ne "" } | Where-Object { -not (Test-Path -LiteralPath (Join-Path $_ "node.exe")) }) -join ";"
+          $output = Get-Content -Raw -LiteralPath install/windows/install-video.ps1 | Invoke-Expression
+          $output
+          if (($output | Out-String) -match "Downloading Node.js") { throw "The re-run downloaded Node.js again." }
+          $bin = Join-Path $env:LOCALAPPDATA "Lumeri\cli\bin"
+          $entries = @(([Environment]::GetEnvironmentVariable("Path", "User") -split ";") | Where-Object { $_ -ieq $bin })
+          if ($entries.Count -ne 1) { throw "The luvi folder appears $($entries.Count) times in the user Path." }
+
+      - name: Run luvi from a new window's Path
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+          $launcher = Join-Path $env:LOCALAPPDATA "Lumeri\cli\bin\luvi.cmd"
+          if ((Get-Command luvi).Source -ne $launcher) { throw "luvi resolved to $((Get-Command luvi).Source)." }
+          $version = (& luvi --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -ne "1.0.1") { throw "luvi --version printed '$version'." }
+
+      - name: Report whether cli.lumeri.io serves this installer
+        shell: powershell
+        run: |
+          $publishedPath = Join-Path $env:RUNNER_TEMP "published-install-video.ps1"
+          Invoke-WebRequest -UseBasicParsing -Uri https://cli.lumeri.io/windows/install-video.ps1 -OutFile $publishedPath
+          $published = [IO.File]::ReadAllText($publishedPath) -replace "`r`n", "`n"
+          $source = [IO.File]::ReadAllText((Resolve-Path install/windows/install-video.ps1)) -replace "`r`n", "`n"
+          if ($published -ceq $source) { Write-Output "cli.lumeri.io serves this installer." }
+          else { Write-Output "::warning::cli.lumeri.io serves a different install-video.ps1 than this checkout." }
 
   reproduce-compatibility-package:
     runs-on: ubuntu-latest
