@@ -42,9 +42,9 @@ the user `Path`. `luvi` works in the same window right away; windows that were
 already open need to be reopened. The private Node.js is used only by `luvi` and
 is not added to `Path`.
 
-Run the same command again to repair or update the installation. To remove it,
-delete `%LOCALAPPDATA%\Lumeri\cli` and remove `%LOCALAPPDATA%\Lumeri\cli\bin`
-from the user `Path`.
+Close `luvi`, then run the same command again to repair or update the
+installation. To remove it, delete `%LOCALAPPDATA%\Lumeri\cli` and remove
+`%LOCALAPPDATA%\Lumeri\cli\bin` from the user `Path`.
 
 ### macOS and Linux
 

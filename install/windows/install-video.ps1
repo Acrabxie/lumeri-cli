@@ -5,6 +5,10 @@
     Set-StrictMode -Version Latest
     $ProgressPreference = "SilentlyContinue"
 
+    if ($PSVersionTable.PSVersion.Major -lt 5 -or ($PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -lt 1)) {
+        throw "Lumeri Video CLI needs Windows PowerShell 5.1 or newer."
+    }
+
     $packageName = "lumeri-video"
     $packageVersion = "1.0.1"
     $commandName = "luvi"
@@ -13,10 +17,12 @@
     $nodeVersion = "v26.13.1"
     $nodeBuilds = @{
         AMD64 = @{
+            Arch = "x64"
             Url = "https://nodejs.org/dist/v26.13.1/node-v26.13.1-win-x64.zip"
             Sha256 = "e2edda75bfb089654705cf65a13b58933bfd5f57148e8ebda916f58a2474f1f7"
         }
         ARM64 = @{
+            Arch = "arm64"
             Url = "https://nodejs.org/dist/v26.13.1/node-v26.13.1-win-arm64.zip"
             Sha256 = "181ebe431b90787113a9e4fc80d38ce86d37888a353a0386de44d2872e48cb97"
         }
@@ -36,7 +42,8 @@
     if ([string]::IsNullOrWhiteSpace($localAppData)) {
         throw "The local application data folder could not be resolved."
     }
-    $installRoot = Join-Path $localAppData "Lumeri\cli"
+    $lumeriRoot = Join-Path $localAppData "Lumeri"
+    $installRoot = Join-Path $lumeriRoot "cli"
     $nodeRoot = Join-Path $installRoot "node"
     $nodeDirectory = Join-Path $nodeRoot $nodeVersion
     $nodeExecutable = Join-Path $nodeDirectory "node.exe"
@@ -45,8 +52,7 @@
     $packageDirectory = Join-Path $packagePrefix "node_modules\$packageName"
     $binDirectory = Join-Path $installRoot "bin"
     $launcherPath = Join-Path $binDirectory "$commandName.cmd"
-
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $lockPath = Join-Path $installRoot "install.lock"
 
     function Save-VerifiedDownload([string]$Uri, [string]$Sha256, [string]$Destination, [string]$Label) {
         Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination
@@ -56,64 +62,139 @@
         }
     }
 
-    function Get-NodeVersion([string]$Path) {
-        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-            return ""
+    function Test-NodeRuntime([string]$Directory) {
+        $node = Join-Path $Directory "node.exe"
+        $npm = Join-Path $Directory "node_modules\npm\bin\npm-cli.js"
+        if (-not (Test-Path -LiteralPath $node -PathType Leaf) -or -not (Test-Path -LiteralPath $npm -PathType Leaf)) {
+            return $false
         }
         try {
-            return (& $Path --version | Out-String).Trim()
+            $identity = (& $node -p "process.version+'-'+process.arch" | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $identity -cne "$nodeVersion-$($nodeBuild.Arch)") {
+                return $false
+            }
+            $npmVersion = (& $node $npm --version | Out-String).Trim()
+            return ($LASTEXITCODE -eq 0 -and $npmVersion -match '^\d+\.\d+\.\d+$')
         }
         catch {
-            return ""
+            return $false
         }
     }
 
-    function Remove-OwnedDirectory([string]$Path, [string]$Parent) {
+    function Remove-OwnedDirectory([string]$Path, [string]$Root) {
         if ([string]::IsNullOrEmpty($Path) -or -not [IO.Directory]::Exists($Path)) {
             return
         }
-        $resolvedPath = [IO.Path]::GetFullPath($Path)
-        $parentPrefix = [IO.Path]::GetFullPath($Parent).TrimEnd("\") + "\"
-        if (-not $resolvedPath.StartsWith($parentPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Refusing to remove a directory outside $Parent."
+        $resolvedPath = [IO.Path]::GetFullPath($Path).TrimEnd("\")
+        $resolvedRoot = [IO.Path]::GetFullPath($Root).TrimEnd("\")
+        if (-not $resolvedPath.StartsWith($resolvedRoot + "\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to remove $Path because it is outside $Root."
+        }
+        $cursor = $resolvedPath
+        while ($cursor.Length -gt $resolvedRoot.Length) {
+            if (([IO.File]::GetAttributes($cursor) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing to remove $Path because $cursor is a link."
+            }
+            $cursor = [IO.Path]::GetDirectoryName($cursor)
         }
         [IO.Directory]::Delete($resolvedPath, $true)
+    }
+
+    function Test-BinEntry([string]$Entry) {
+        return [Environment]::ExpandEnvironmentVariables($Entry).Trim().Trim('"').TrimEnd("\") -ieq $binDirectory.TrimEnd("\")
+    }
+
+    function Find-NewWindowCommand([string[]]$Directories) {
+        $extensions = @(".ps1") + @(([string]$env:PATHEXT) -split ";" | Where-Object { $_ -ne "" })
+        foreach ($directory in $Directories) {
+            foreach ($extension in $extensions) {
+                try {
+                    $candidate = [IO.Path]::Combine([Environment]::ExpandEnvironmentVariables($directory).Trim().Trim('"'), $commandName + $extension)
+                }
+                catch {
+                    continue
+                }
+                if ([IO.File]::Exists($candidate)) {
+                    return [IO.Path]::GetFullPath($candidate)
+                }
+            }
+        }
+        return ""
     }
 
     $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     $workingDirectory = $null
     $stagingDirectory = $null
+    $retiredNodeDirectory = $null
+    $installLock = $null
+    $originalSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
+    $isolatedVariables = @("NODE_OPTIONS", "NODE_PATH")
+    $savedVariables = @{}
+    foreach ($name in $isolatedVariables) {
+        $savedVariables[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+    }
 
     try {
+        if ([int]$originalSecurityProtocol -ne 0 -and ($originalSecurityProtocol -band [Net.SecurityProtocolType]::Tls12) -eq 0) {
+            [Net.ServicePointManager]::SecurityProtocol = $originalSecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        foreach ($name in $isolatedVariables) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        }
+
+        [void][IO.Directory]::CreateDirectory($nodeRoot)
+        try {
+            $installLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        }
+        catch [IO.IOException] {
+            throw "Another Lumeri Video CLI installation is running. Wait for it to finish, then run the installer again."
+        }
+
+        $runningCopies = @(Get-Process -Name node -ErrorAction SilentlyContinue | Where-Object {
+            $processPath = $null
+            try { $processPath = $_.Path } catch { }
+            $processPath -and $processPath.StartsWith($nodeRoot + "\", [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($runningCopies.Count -gt 0) {
+            throw "Lumeri Video CLI is running (process $($runningCopies[0].Id)). Close every window running luvi, then run the installer again."
+        }
+
         $workingDirectory = [IO.Directory]::CreateDirectory(
             (Join-Path $tempRoot ("lumeri-video-install-" + [Guid]::NewGuid().ToString("N")))
         ).FullName
-        [void][IO.Directory]::CreateDirectory($nodeRoot)
 
-        if ((Get-NodeVersion $nodeExecutable) -cne $nodeVersion) {
-            Write-Output "Downloading Node.js $nodeVersion for Lumeri Video CLI..."
+        if (-not (Test-NodeRuntime $nodeDirectory)) {
+            Write-Output "Downloading Node.js $nodeVersion ($($nodeBuild.Arch)) for Lumeri Video CLI..."
             $nodeArchivePath = Join-Path $workingDirectory "node.zip"
             Save-VerifiedDownload $nodeBuild.Url $nodeBuild.Sha256 $nodeArchivePath "Node.js archive"
 
-            Remove-OwnedDirectory $nodeDirectory $nodeRoot
             $stagingDirectory = Join-Path $nodeRoot ("staging-" + [Guid]::NewGuid().ToString("N"))
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             [IO.Compression.ZipFile]::ExtractToDirectory($nodeArchivePath, $stagingDirectory)
-            [IO.Directory]::Move(
-                (Join-Path $stagingDirectory ([IO.Path]::GetFileNameWithoutExtension($nodeBuild.Url))),
-                $nodeDirectory
-            )
-            if ((Get-NodeVersion $nodeExecutable) -cne $nodeVersion) {
+            $stagedNodeDirectory = Join-Path $stagingDirectory ([IO.Path]::GetFileNameWithoutExtension($nodeBuild.Url))
+            if (-not (Test-NodeRuntime $stagedNodeDirectory)) {
                 throw "The downloaded Node.js $nodeVersion could not be started."
             }
+
+            if ([IO.Directory]::Exists($nodeDirectory)) {
+                $retiredNodeDirectory = Join-Path $nodeRoot ("retired-" + [Guid]::NewGuid().ToString("N"))
+                try {
+                    [IO.Directory]::Move($nodeDirectory, $retiredNodeDirectory)
+                }
+                catch {
+                    $retiredNodeDirectory = $null
+                    throw "The private Node.js in $nodeDirectory is in use. Close every window running luvi, then run the installer again."
+                }
+            }
+            [IO.Directory]::Move($stagedNodeDirectory, $nodeDirectory)
         }
 
         $archivePath = Join-Path $workingDirectory "$packageName-$packageVersion.tgz"
         Save-VerifiedDownload $archiveUrl $expectedSha256 $archivePath "Lumeri Video CLI archive"
 
-        & $nodeExecutable $npmCli install --global --prefix $packagePrefix $archivePath --ignore-scripts --no-bin-links --no-audit --no-fund --no-update-notifier
+        & $nodeExecutable $npmCli install --global --prefix $packagePrefix $archivePath --ignore-scripts --no-bin-links --no-audit --no-fund --no-update-notifier --offline=false --prefer-offline=false --dry-run=false
         if ($LASTEXITCODE -ne 0) {
-            throw "npm failed to install Lumeri Video CLI."
+            throw "npm could not install Lumeri Video CLI (exit code $LASTEXITCODE). npm downloads the package's dependencies from the npm registry: check the network connection and any registry, proxy or certificate settings in %USERPROFILE%\.npmrc or npm_config_* environment variables, then run the installer again."
         }
 
         $installedManifest = Join-Path $packageDirectory "package.json"
@@ -138,64 +219,108 @@
             "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & `"%dp0%..\node\$nodeVersion\node.exe`" `"%dp0%..\lib\node_modules\$packageName\bin\$commandName.js`" %*",
             ""
         ) -join "`r`n"
-        [IO.File]::WriteAllText($launcherPath, $launcher, [Text.Encoding]::ASCII)
+        $pendingLauncherPath = "$launcherPath.new"
+        [IO.File]::WriteAllText($pendingLauncherPath, $launcher, [Text.Encoding]::ASCII)
+        Move-Item -LiteralPath $pendingLauncherPath -Destination $launcherPath -Force
 
         $reportedVersion = (& $launcherPath --version | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or $reportedVersion -cne $packageVersion) {
             throw "The installed luvi command did not start correctly."
         }
 
-        foreach ($earlierNodeDirectory in @(Get-ChildItem -LiteralPath $nodeRoot -Directory | Where-Object { $_.Name -cne $nodeVersion })) {
+        foreach ($earlierDirectory in @(Get-ChildItem -LiteralPath $nodeRoot -Directory -Force | Where-Object {
+            ($_.Name -match '^v\d+\.\d+\.\d+$' -and $_.Name -cne $nodeVersion) -or $_.Name -match '^(staging|retired)-[0-9a-f]{32}$'
+        })) {
             try {
-                Remove-OwnedDirectory $earlierNodeDirectory.FullName $nodeRoot
+                Remove-OwnedDirectory $earlierDirectory.FullName $lumeriRoot
             }
             catch {
-                Write-Output "An earlier Node.js copy at $($earlierNodeDirectory.FullName) is still in use; delete it after closing luvi."
+                Write-Warning "Could not remove the earlier Node.js folder $($earlierDirectory.FullName). $($_.Exception.Message)"
             }
         }
 
-        $normalizedBinDirectory = $binDirectory.TrimEnd("\")
         $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
         try {
             $userPath = [string]$environmentKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            $userPathEntries = @($userPath -split ";" | Where-Object { $_ -ne "" })
-            $onUserPath = @($userPathEntries | Where-Object {
-                [Environment]::ExpandEnvironmentVariables($_).TrimEnd("\") -ieq $normalizedBinDirectory
-            }).Count -gt 0
-            if (-not $onUserPath) {
-                $environmentKey.SetValue("Path", (@($binDirectory) + $userPathEntries) -join ";", [Microsoft.Win32.RegistryValueKind]::ExpandString)
-                [Environment]::SetEnvironmentVariable("LumeriCliInstallerRefresh", $null, "User")
+            $userPathEntries = @(@($binDirectory) + @($userPath -split ";" | Where-Object { $_ -ne "" -and -not (Test-BinEntry $_) }))
+            $newUserPath = $userPathEntries -join ";"
+            if ($newUserPath -cne $userPath) {
+                $environmentKey.SetValue("Path", $newUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                [Environment]::SetEnvironmentVariable("LumeriCliInstallerRefresh", [NullString]::Value, "User")
             }
         }
         finally {
             $environmentKey.Close()
         }
+        $env:Path = (@($binDirectory) + @($env:Path -split ";" | Where-Object { $_ -ne "" -and -not (Test-BinEntry $_) })) -join ";"
 
-        $sessionPathEntries = @($env:Path -split ";" | Where-Object { $_ -ne "" })
-        if (@($sessionPathEntries | Where-Object { $_.TrimEnd("\") -ieq $normalizedBinDirectory }).Count -eq 0) {
-            $env:Path = (@($binDirectory) + $sessionPathEntries) -join ";"
+        $problems = @()
+        $windowCommand = @(Get-Command $commandName -ErrorAction SilentlyContinue)[0]
+        if ($null -eq $windowCommand) {
+            $problems += "This window does not find luvi."
+        }
+        elseif ($windowCommand.CommandType -in "Alias", "Function", "Filter", "Cmdlet") {
+            $problems += "In this window, luvi is the PowerShell $($windowCommand.CommandType.ToString().ToLowerInvariant()) $($windowCommand.Name) ($($windowCommand.Definition)). Remove it from your PowerShell profile."
+        }
+        elseif ($windowCommand.Source -ine $launcherPath) {
+            $problems += "In this window, luvi runs $($windowCommand.Source)."
+        }
+        $machinePathEntries = @(([string][Environment]::GetEnvironmentVariable("Path", "Machine")) -split ";" | Where-Object { $_ -ne "" })
+        $newWindowCommand = Find-NewWindowCommand ($machinePathEntries + $userPathEntries)
+        if ($newWindowCommand -eq "") {
+            $problems += "New windows will not find luvi."
+        }
+        elseif ($newWindowCommand -ine $launcherPath) {
+            $problems += "New windows will run $newWindowCommand, because its folder comes earlier on the system Path. Remove that copy (for an npm install: npm uninstall --global lumeri-video, or lumeri-cli for the combined package)."
         }
 
-        $machinePathEntries = @(([string][Environment]::GetEnvironmentVariable("Path", "Machine")) -split ";" |
-            Where-Object { $_ -ne "" } |
-            ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd("\") })
-        $otherCommands = @(Get-Command $commandName -All -CommandType Application, ExternalScript -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -ne $launcherPath })
-        foreach ($otherCommand in $otherCommands) {
-            $otherDirectory = [IO.Path]::GetDirectoryName($otherCommand.Source).TrimEnd("\")
-            if (@($machinePathEntries | Where-Object { $_ -ieq $otherDirectory }).Count -gt 0) {
-                Write-Warning "New windows will run another luvi at $($otherCommand.Source) before this one, because its folder is on the system Path. Remove it (for an npm install: npm uninstall --global lumeri-video, or lumeri-cli for the combined package)."
-            }
-            else {
+        if ($problems.Count -eq 0) {
+            foreach ($otherCommand in @(Get-Command $commandName -All -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Where-Object { $_.Source -ine $launcherPath })) {
                 Write-Output "An earlier luvi is still present at $($otherCommand.Source); it is no longer used and can be removed."
             }
+            Write-Output "Installed Lumeri Video CLI $packageVersion in $installRoot."
+            Write-Output "Run 'luvi --help' to get started. Terminal windows that were already open need to be reopened before they find luvi."
         }
-
-        Write-Output "Installed Lumeri Video CLI $packageVersion in $installRoot."
-        Write-Output "Run 'luvi --help' to get started. Terminal windows that were already open need to be reopened before they find luvi."
+        else {
+            foreach ($problem in $problems) {
+                Write-Warning $problem
+            }
+            Write-Output "Installed Lumeri Video CLI $packageVersion in $installRoot, but typing luvi does not start it yet (see the warnings above)."
+            Write-Output "Until that is fixed, start it with: & `"$launcherPath`""
+        }
     }
     finally {
-        Remove-OwnedDirectory $stagingDirectory $nodeRoot
-        Remove-OwnedDirectory $workingDirectory $tempRoot
+        if ($null -ne $retiredNodeDirectory -and [IO.Directory]::Exists($retiredNodeDirectory) -and -not [IO.Directory]::Exists($nodeDirectory)) {
+            try {
+                [IO.Directory]::Move($retiredNodeDirectory, $nodeDirectory)
+            }
+            catch {
+                Write-Warning "Could not restore the previous Node.js folder from $retiredNodeDirectory. $($_.Exception.Message)"
+            }
+        }
+        try {
+            Remove-OwnedDirectory $stagingDirectory $lumeriRoot
+        }
+        catch {
+            Write-Warning "Could not remove the temporary folder $stagingDirectory. $($_.Exception.Message)"
+        }
+        try {
+            Remove-OwnedDirectory $workingDirectory $tempRoot
+        }
+        catch {
+            Write-Warning "Could not remove the temporary folder $workingDirectory. $($_.Exception.Message)"
+        }
+        foreach ($name in $isolatedVariables) {
+            if ($null -eq $savedVariables[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+            }
+            else {
+                Set-Item -LiteralPath "Env:$name" -Value $savedVariables[$name]
+            }
+        }
+        [Net.ServicePointManager]::SecurityProtocol = $originalSecurityProtocol
+        if ($null -ne $installLock) {
+            $installLock.Dispose()
+        }
     }
 }
