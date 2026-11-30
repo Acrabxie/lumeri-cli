@@ -47,7 +47,7 @@ jobs:
 
   windows-irm-install:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -104,7 +104,10 @@ jobs:
           $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
           $rawUserPath = $environmentKey.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
           if ($null -eq $rawUserPath) { [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP "user-path-absent"), "") }
-          else { [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP "user-path-original"), [string]$rawUserPath) }
+          else {
+            [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP "user-path-original"), [string]$rawUserPath)
+            [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP "user-path-kind"), $environmentKey.GetValueKind("Path").ToString())
+          }
 
           $earlierBin = Join-Path $env:APPDATA "lumeri-ci-earlier-npm"
           New-Item -ItemType Directory -Force -Path $earlierBin | Out-Null
@@ -113,13 +116,16 @@ jobs:
           $environmentKey.Close()
           $env:Path = "$env:Path;$earlierBin"
 
+          $emptyCache = Join-Path $env:RUNNER_TEMP "empty-npm-cache"
+          if (Test-Path -LiteralPath $emptyCache) { throw "The npm cache for this check must start empty." }
           $protocolBefore = [Net.ServicePointManager]::SecurityProtocol
           $env:NODE_OPTIONS = "--lumeri-ci-invalid-option"
           $env:npm_config_offline = "true"
-          $env:npm_config_cache = Join-Path $env:RUNNER_TEMP "empty-npm-cache"
+          $env:npm_config_cache = $emptyCache
           $output = Get-Content -Raw -LiteralPath install/windows/install-video.ps1 | Invoke-Expression 3>&1
           $output
           if ($env:NODE_OPTIONS -ne "--lumeri-ci-invalid-option") { throw "The installer did not restore NODE_OPTIONS." }
+          if ($env:npm_config_offline -ne "true" -or $env:npm_config_cache -ne $emptyCache) { throw "The installer changed the caller's npm settings." }
           Remove-Item -LiteralPath Env:NODE_OPTIONS, Env:npm_config_offline, Env:npm_config_cache
           if ([Net.ServicePointManager]::SecurityProtocol -ne $protocolBefore) { throw "The installer changed SecurityProtocol from $protocolBefore to $([Net.ServicePointManager]::SecurityProtocol)." }
 
@@ -154,7 +160,7 @@ jobs:
           $earlierBin = Join-Path $env:APPDATA "lumeri-ci-earlier-npm"
           $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
           $rawUserPath = [string]$environmentKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-          $environmentKey.SetValue("Path", (@($earlierBin) + @($rawUserPath -split ";" | Where-Object { $_ -ne "" -and $_ -ine $earlierBin })) -join ";", [Microsoft.Win32.RegistryValueKind]::ExpandString)
+          $environmentKey.SetValue("Path", (@($earlierBin) + @($rawUserPath -split ";" | Where-Object { $_ -ne "" -and $_ -ine $earlierBin }) + @("")) -join ";", [Microsoft.Win32.RegistryValueKind]::String)
           $environmentKey.Close()
           $env:Path = "$earlierBin;$env:Path"
           if ((Get-Command luvi).Source -ne (Join-Path $earlierBin "luvi.ps1")) { throw "Setup failed: the earlier luvi.ps1 should come first before the re-run." }
@@ -165,8 +171,13 @@ jobs:
           if ($text -match "Downloading Node.js") { throw "The re-run downloaded Node.js again." }
           if ($text -match "does not start it yet") { throw "The re-run reported that luvi does not start." }
           if ((Get-Command luvi).Source -ne $launcher) { throw "After the re-run, this window resolves luvi to $((Get-Command luvi).Source)." }
-          $rawUserPath = [string](Get-Item -LiteralPath HKCU:\Environment).GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-          if (-not $rawUserPath.StartsWith("$bin;")) { throw "The user Path does not start with the luvi folder: $rawUserPath" }
+          $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")
+          $rawUserPath = [string]$environmentKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $pathKind = $environmentKey.GetValueKind("Path")
+          $environmentKey.Close()
+          if ($pathKind -ne [Microsoft.Win32.RegistryValueKind]::String) { throw "The installer changed a REG_SZ user Path to $pathKind." }
+          if (-not $rawUserPath.StartsWith("$bin;$earlierBin;")) { throw "The user Path should start with the luvi folder and keep the rest in order: $rawUserPath" }
+          if (-not $rawUserPath.EndsWith(";")) { throw "The installer dropped the trailing empty entry: $rawUserPath" }
           $entries = @(($rawUserPath -split ";") | Where-Object { $_ -ieq $bin })
           if ($entries.Count -ne 1) { throw "The luvi folder appears $($entries.Count) times in the user Path." }
           $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
@@ -195,9 +206,120 @@ jobs:
           Set-Alias -Name luvi -Value Get-Date -Scope Global
           $output = Get-Content -Raw -LiteralPath install/windows/install-video.ps1 | Invoke-Expression 3>&1
           $output
+          $warnings = @($output | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message })
+          if (@($warnings | Where-Object { $_ -match "PowerShell alias luvi" }).Count -ne 1) { throw "The alias was not reported as a warning: $($warnings -join ' | ')" }
           $text = $output | Out-String
           if ($text -notmatch "typing luvi does not start it yet") { throw "The installer did not report that luvi is shadowed." }
-          if ($text -notmatch "PowerShell alias luvi") { throw "The warning does not name the alias." }
+          if ($text -notmatch [regex]::Escape("start it with: & `"$(Join-Path $env:LOCALAPPDATA 'Lumeri\cli\bin\luvi.cmd')`"")) { throw "The installer did not print the launcher path." }
+          if ((Get-Alias -Name luvi).Definition -ne "Get-Date") { throw "The installer changed the caller's alias." }
+          Remove-Item -LiteralPath Alias:luvi
+
+      - name: Keep the previous launcher when replacing it fails
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install/windows/install-video.ps1), [ref]$tokens, [ref]$errors)
+          $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Publish-File" }, $true)
+          if ($null -eq $definition) { throw "Publish-File was not found in the installer." }
+          . ([scriptblock]::Create($definition.Extent.Text))
+
+          $directory = Join-Path $env:RUNNER_TEMP "launcher-replace"
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $target = Join-Path $directory "luvi.cmd"
+          $pending = "$target.new"
+          [IO.File]::WriteAllText($target, "old")
+          [IO.File]::WriteAllText($pending, "new")
+          $handle = [IO.File]::Open($pending, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+          $failed = $false
+          try { Publish-File $pending $target } catch { $failed = $true; Write-Output "Replacement failed as expected: $($_.Exception.Message)" } finally { $handle.Dispose() }
+          if (-not $failed) { throw "Replacing with a locked pending file unexpectedly succeeded." }
+          if (-not (Test-Path -LiteralPath $target) -or [IO.File]::ReadAllText($target) -ne "old") { throw "The previous launcher was lost when the replacement failed." }
+
+          Publish-File $pending $target
+          if ([IO.File]::ReadAllText($target) -ne "new" -or (Test-Path -LiteralPath $pending)) { throw "An unlocked replacement did not complete." }
+          $fresh = Join-Path $directory "fresh.cmd"
+          [IO.File]::WriteAllText("$fresh.new", "first")
+          Publish-File "$fresh.new" $fresh
+          if ([IO.File]::ReadAllText($fresh) -ne "first") { throw "A first-time launcher was not created." }
+          Remove-Item -LiteralPath $directory -Recurse -Force
+
+      - name: Keep the installation and the caller's settings when npm fails
+        shell: powershell
+        run: |
+          $env:Path = (($env:Path -split ";") | Where-Object { $_ -ne "" } | Where-Object { -not (Test-Path -LiteralPath (Join-Path $_ "node.exe")) }) -join ";"
+          $env:NODE_OPTIONS = "--max-old-space-size=4096"
+          $env:npm_config_registry = "http://127.0.0.1:9/"
+          $env:npm_config_fetch_retries = "0"
+          $env:npm_config_cache = Join-Path $env:RUNNER_TEMP "unreachable-registry-cache"
+          $message = ""
+          try { $output = Get-Content -Raw -LiteralPath install/windows/install-video.ps1 | Invoke-Expression 3>&1; $output } catch { $message = $_.Exception.Message; Write-Output "Installer failed as expected: $message" }
+          if ($message -notmatch "npm could not install Lumeri Video CLI") { throw "Expected the npm failure message, got: '$message'" }
+          if ($env:NODE_OPTIONS -ne "--max-old-space-size=4096") { throw "NODE_OPTIONS was not restored after a failure." }
+          Remove-Item -LiteralPath Env:NODE_OPTIONS, Env:npm_config_registry, Env:npm_config_fetch_retries, Env:npm_config_cache
+          $lock = [IO.File]::Open((Join-Path $env:LOCALAPPDATA "Lumeri\cli\install.lock"), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+          $lock.Dispose()
+          $version = (& (Join-Path $env:LOCALAPPDATA "Lumeri\cli\bin\luvi.cmd") --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -ne "1.0.1") { throw "The existing installation stopped working after npm failed: '$version'." }
+
+      - name: Keep content behind a linked Node.js folder
+        shell: powershell
+        run: |
+          $env:Path = (($env:Path -split ";") | Where-Object { $_ -ne "" } | Where-Object { -not (Test-Path -LiteralPath (Join-Path $_ "node.exe")) }) -join ";"
+          $nodeRoot = Join-Path $env:LOCALAPPDATA "Lumeri\cli\node"
+          $target = Join-Path $env:RUNNER_TEMP "version-link-target"
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          Set-Content -LiteralPath (Join-Path $target "marker.txt") -Value "keep"
+          $link = Join-Path $nodeRoot "v25.0.0"
+          New-Item -ItemType Junction -Path $link -Target $target | Out-Null
+          $env:NODE_OPTIONS = "--max-old-space-size=4096"
+          $WarningPreference = "Stop"
+          $output = Get-Content -Raw -LiteralPath install/windows/install-video.ps1 | Invoke-Expression 3>&1
+          $WarningPreference = "Continue"
+          $output
+          $warnings = @($output | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message })
+          if (@($warnings | Where-Object { $_ -match "v25\.0\.0" -and $_ -match "is a link" }).Count -ne 1) { throw "The linked folder was not reported: $($warnings -join ' | ')" }
+          if (-not (Test-Path -LiteralPath (Join-Path $target "marker.txt"))) { throw "Content behind the link was deleted." }
+          if ($env:NODE_OPTIONS -ne "--max-old-space-size=4096") { throw "NODE_OPTIONS was not restored." }
+          Remove-Item -LiteralPath Env:NODE_OPTIONS
+          $lock = [IO.File]::Open((Join-Path $env:LOCALAPPDATA "Lumeri\cli\install.lock"), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+          $lock.Dispose()
+          [IO.Directory]::Delete($link)
+          if (-not (Test-Path -LiteralPath (Join-Path $target "marker.txt"))) { throw "Removing the test link deleted its target." }
+
+      - name: Refuse to install through a linked Lumeri folder
+        shell: powershell
+        run: |
+          $env:Path = (($env:Path -split ";") | Where-Object { $_ -ne "" } | Where-Object { -not (Test-Path -LiteralPath (Join-Path $_ "node.exe")) }) -join ";"
+          $lumeriRoot = Join-Path $env:LOCALAPPDATA "Lumeri"
+          $target = Join-Path $env:RUNNER_TEMP "root-link-target"
+          $marker = Join-Path $target "cli\node\v25.0.0\marker.txt"
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $marker) | Out-Null
+          Set-Content -LiteralPath $marker -Value "keep"
+          Rename-Item -LiteralPath $lumeriRoot -NewName "Lumeri.ci-real"
+          try {
+            New-Item -ItemType Junction -Path $lumeriRoot -Target $target | Out-Null
+            $message = ""
+            try { $output = Get-Content -Raw -LiteralPath install/windows/install-video.ps1 | Invoke-Expression 3>&1; $output } catch { $message = $_.Exception.Message; Write-Output "Installer refused as expected: $message" }
+            if ($message -notmatch "is a link to another folder") { throw "Expected a refusal for the linked folder, got: '$message'" }
+            if (-not (Test-Path -LiteralPath $marker)) { throw "Content behind the linked Lumeri folder was deleted." }
+            if (@(Get-ChildItem -LiteralPath $target -Recurse -Force).Count -ne 4) { throw "The installer wrote into the linked folder." }
+          }
+          finally {
+            if (Test-Path -LiteralPath $lumeriRoot) { [IO.Directory]::Delete($lumeriRoot) }
+            Rename-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "Lumeri.ci-real") -NewName "Lumeri"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $lumeriRoot "cli\bin\luvi.cmd"))) { throw "The real installation was not put back." }
+
+      - name: Fail clearly when Windows cannot run .cmd files
+        shell: powershell
+        run: |
+          $env:Path = (($env:Path -split ";") | Where-Object { $_ -ne "" } | Where-Object { -not (Test-Path -LiteralPath (Join-Path $_ "node.exe")) }) -join ";"
+          $originalPathExt = $env:PATHEXT
+          $env:PATHEXT = ".COM;.EXE"
+          $message = ""
+          try { $output = Get-Content -Raw -LiteralPath install/windows/install-video.ps1 | Invoke-Expression 3>&1; $output } catch { $message = $_.Exception.Message } finally { $env:PATHEXT = $originalPathExt }
+          if ($message -notmatch "PATHEXT does not include \.CMD") { throw "Expected the PATHEXT message, got: '$message'" }
 
       - name: Run luvi from a new window's Path
         shell: powershell
@@ -218,16 +340,27 @@ jobs:
           if ($published -ceq $source) { Write-Output "cli.lumeri.io serves this installer." }
           else { Write-Output "::warning::cli.lumeri.io serves a different install-video.ps1 than this checkout." }
 
-      - name: Restore the runner's user Path
+      - name: Restore the runner's user Path and remove test fixtures
         if: always()
         shell: powershell
         run: |
           $original = Join-Path $env:RUNNER_TEMP "user-path-original"
           $absent = Join-Path $env:RUNNER_TEMP "user-path-absent"
           $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
-          if (Test-Path -LiteralPath $original) { $environmentKey.SetValue("Path", [IO.File]::ReadAllText($original), [Microsoft.Win32.RegistryValueKind]::ExpandString) }
-          elseif (Test-Path -LiteralPath $absent) { $environmentKey.DeleteValue("Path", $false) }
+          if (Test-Path -LiteralPath $original) {
+            $kind = [Microsoft.Win32.RegistryValueKind][IO.File]::ReadAllText((Join-Path $env:RUNNER_TEMP "user-path-kind"))
+            $expected = [IO.File]::ReadAllText($original)
+            $environmentKey.SetValue("Path", $expected, $kind)
+            $restored = [string]$environmentKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($restored -cne $expected -or $environmentKey.GetValueKind("Path") -ne $kind) { throw "The user Path was not restored." }
+          }
+          elseif (Test-Path -LiteralPath $absent) {
+            $environmentKey.DeleteValue("Path", $false)
+            if ($null -ne $environmentKey.GetValue("Path")) { throw "The user Path was not removed again." }
+          }
           $environmentKey.Close()
+          $earlierBin = Join-Path $env:APPDATA "lumeri-ci-earlier-npm"
+          if (Test-Path -LiteralPath $earlierBin) { Remove-Item -LiteralPath $earlierBin -Recurse -Force }
 
   test-private-node:
     runs-on: ubuntu-latest

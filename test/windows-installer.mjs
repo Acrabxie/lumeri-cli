@@ -84,18 +84,40 @@ assert.ok(
   "luvi.cmd must run the package entry with the private Node.js",
 );
 assert.match(script, /\[IO\.File\]::WriteAllText\(\$pendingLauncherPath, \$launcher, \[Text\.Encoding\]::ASCII\)/);
+assert.match(script, /Publish-File \$pendingLauncherPath \$launcherPath/);
+assert.match(script, /\[IO\.File\]::Replace\(\$Source, \$Destination, \[NullString\]::Value\)/, "an existing launcher must be replaced in one step");
+assert.doesNotMatch(script, /\bMove-Item\b/, "Move-Item -Force deletes the target before the move can fail");
 assert.match(script, /& \$launcherPath --version/);
-assert.match(script, /GetValue\("Path", "", \[Microsoft\.Win32\.RegistryValueOptions\]::DoNotExpandEnvironmentNames\)/);
-assert.match(script, /SetValue\("Path", .+\[Microsoft\.Win32\.RegistryValueKind\]::ExpandString\)/);
+assert.match(script, /GetValue\("Path", \$null, \[Microsoft\.Win32\.RegistryValueOptions\]::DoNotExpandEnvironmentNames\)/);
+assert.match(script, /SetValue\("Path", \$newUserPath, \$pathKind\)/, "the user Path must keep its registry type");
+assert.match(script, /\$pathKind = \[Microsoft\.Win32\.RegistryValueKind\]::String/);
 assert.doesNotMatch(script, /SetEnvironmentVariable\("Path"/, "rewriting Path through .NET would turn REG_EXPAND_SZ into REG_SZ");
 assert.match(script, /SetEnvironmentVariable\("LumeriCliInstallerRefresh", \[NullString\]::Value, "User"\)/, "PowerShell 7 turns $null into an empty registry value");
-assert.equal(
-  script.split('Where-Object { $_ -ne "" -and -not (Test-BinEntry $_) }').length - 1,
-  2,
-  "the luvi folder must move to the front of both the user Path and this window's Path",
+assert.ok(
+  script.includes('@(@($binDirectory) + @(if ($userPath -ne "") { $userPath -split ";" | Where-Object { -not (Test-BinEntry $_) } }))'),
+  "the luvi folder must move to the front of the user Path while every other entry stays as it was",
 );
-assert.match(script, /@\(Get-Command \$commandName -ErrorAction SilentlyContinue\)\[0\]/, "the installer must check what typing luvi runs");
-assert.match(script, /Find-NewWindowCommand \(\$machinePathEntries \+ \$userPathEntries\)/, "the installer must check what new windows run");
+assert.ok(
+  script.includes('$env:Path = (@($binDirectory) + @($env:Path -split ";" | Where-Object { $_ -ne "" -and -not (Test-BinEntry $_) })) -join ";"'),
+  "the luvi folder must move to the front of this window's Path",
+);
+assert.match(script, /\$windowCommand = Get-Command \$commandName -ErrorAction SilentlyContinue \| Select-Object -First 1/, "the installer must check what typing luvi runs");
+assert.ok(
+  script.includes('$env:Path = (@([Environment]::GetEnvironmentVariable("Path", "Machine"), [Environment]::GetEnvironmentVariable("Path", "User")) | Where-Object { $_ }) -join ";"'),
+  "new windows must be checked against the Path Windows builds for them",
+);
+assert.match(script, /\$newWindowCommand = Get-Command \$commandName -CommandType Application, ExternalScript -ErrorAction SilentlyContinue \| Select-Object -First 1/);
+assert.doesNotMatch(script, /\)\[0\]/, "indexing an empty result fails under Set-StrictMode");
+assert.match(script, /^\s+\$WarningPreference = "Continue"\r?$/m, "a caller's $WarningPreference must not turn cleanup warnings into errors");
+assert.match(script, /PATHEXT does not include \.CMD/);
+assert.ok(
+  script.includes("foreach ($managedDirectory in @($lumeriRoot, $installRoot, $nodeRoot, $nodeDirectory, $packagePrefix, $binDirectory))"),
+  "the installer must refuse to write through linked folders",
+);
+assert.equal(script.split("-TrustRoot").length - 1, 1, "only the system temporary folder may be trusted as a cleanup root");
+assert.match(script, /\$ioError -isnot \[IO\.IOException\]/);
+assert.match(script, /\(\$ioError\.HResult -band 0xFFFF\) -in 32, 33/, "only a sharing violation means another installation is running");
+assert.match(script, /Get-CimInstance -ClassName Win32_Process -Filter "Name = 'node\.exe'"/, "32-bit PowerShell must still see a running 64-bit luvi");
 assert.match(script, /Remove-OwnedDirectory \$workingDirectory \$tempRoot/);
 assert.match(script, /\[IO\.Directory\]::Delete\(\$resolvedPath, \$true\)/);
 assert.doesNotMatch(script, /\b(?:Invoke-Expression|iex|Start-Process|winget|choco|msiexec|Set-ExecutionPolicy|cmd\.exe|powershell\.exe|pwsh)\b/i);
@@ -111,16 +133,27 @@ for (const step of [
   "Re-run with an earlier luvi ahead of the installed one",
   "Repair a private Node.js whose npm is missing",
   "Report a PowerShell alias that shadows luvi",
+  "Keep the previous launcher when replacing it fails",
+  "Keep the installation and the caller's settings when npm fails",
+  "Keep content behind a linked Node.js folder",
+  "Refuse to install through a linked Lumeri folder",
+  "Fail clearly when Windows cannot run .cmd files",
   "Run luvi from a new window's Path",
 ]) {
   assert.ok(windowsJob.includes(`- name: ${step}`), `Windows CI must keep the step: ${step}`);
 }
 assert.match(windowsJob, /Remove-Item -LiteralPath \$npmCli/);
-assert.match(windowsJob, /- name: Restore the runner's user Path\r?\n\s+if: always\(\)/);
+assert.match(windowsJob, /- name: Restore the runner's user Path and remove test fixtures\r?\n\s+if: always\(\)/);
+assert.match(windowsJob, /\$node\.Name -eq "Publish-File"/, "Windows CI must exercise the installer's own Publish-File");
+assert.match(windowsJob, /New-Item -ItemType Junction -Path \$lumeriRoot/);
+assert.match(windowsJob, /New-Item -ItemType Junction -Path \$link/);
+assert.match(windowsJob, /\$WarningPreference = "Stop"/);
 assert.equal((windowsJob.match(/node\.exe test\/[\w-]+\.mjs\r?\n\s+if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}/g) || []).length, 3);
-for (const match of windowsJob.matchAll(/node\\(v\d+\.\d+\.\d+)\\/g)) {
-  assert.equal(match[1], node.version, "Windows CI must exercise the installer's pinned Node.js folder");
-}
+const pinnedNodeReferences = [
+  ...windowsJob.matchAll(/"(v\d+\.\d+\.\d+)\\node_modules\\npm\\bin\\npm-cli\.js"/g),
+  ...windowsJob.matchAll(/\$_\.Name -ne "(v\d+\.\d+\.\d+)"/g),
+].map((match) => match[1]);
+assert.deepEqual(pinnedNodeReferences, [node.version, node.version], "Windows CI must exercise the installer's pinned Node.js folder");
 const privateNodeJob = workflow.match(/\n  test-private-node:\r?\n([\s\S]*?)(?=\n  [a-z][\w-]*:\r?\n|$)/)?.[1] || "";
 assert.match(privateNodeJob, new RegExp(`node-version: ${node.version.slice(1).replaceAll(".", "\\.")}\\r?\\n`), "CI must run the suite on the Node.js the installer ships");
 assert.match(privateNodeJob, /npm test/);
